@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# fm - fast mount for removable storage.
+# Uses udisksctl when it works, otherwise mimics it with lsblk/mount/umount/mkdir.
+# Paths of mounted filesystems go to stdout, everything else to stderr.
+set -uo pipefail
+
+VERSION=0.1.0
+SYSFS=${FM_SYSFS:-/sys}        # overridable for the test suite
+MEDIA=${FM_MEDIA:-/run/media}
+UDEV=${FM_UDEV:-/run/udev}
+
+NATIVE=0 FORCE=0 ALL=0 READONLY=0 OPTS=''
+
+msg()  { printf '%s\n' "$*" >&2; }
+warn() { msg "fm: $*"; }
+die()  { warn "$*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<'USAGE'
+fm - fast mount for removable storage
+
+Usage:
+  fm [list] [-a]              list removable storage (-a: every block device)
+  fm mount  [TARGET...]       mount; with no target, the only candidate (or ask)
+  fm umount [TARGET...]       unmount
+  fm eject  [TARGET...]       unmount everything on the drive and power it off
+
+Aliases: ls=list, m=mount, u=unmount=umount, e=eject
+
+TARGET is a device (sdb1, /dev/sdb1), a whole disk (sdb), a label, a UUID or
+a mount point.
+
+Options:
+  -a, --all          act on every candidate instead of asking
+  -r, --read-only    mount read-only
+  -o, --options OPT  extra mount options, comma separated
+  -f, --force        allow a TARGET that is not removable (never forces a busy
+                     unmount, and never unmounts system filesystems)
+      --native       do not use udisksctl even if it is available
+  -h, --help         show this help
+  -V, --version      show the version
+USAGE
+}
+
+# --- device table -----------------------------------------------------------
+# Rows are keyed by KNAME (e.g. /dev/sdb1, /dev/dm-0).
+declare -a DEVS=()
+declare -A NAME TYPE SIZE FSTYPE LABEL UUID MNT PARENTS HOT SYSTEM HASKIDS
+
+# Parse one line of `lsblk -P` into the associative array F. Never eval it:
+# labels are controlled by whoever formatted the stick.
+declare -A F
+parse_pairs() {
+  local rest=$1 key val
+  local re='^[[:space:]]*([A-Z0-9_:-]+)="([^"]*)"(.*)$'
+  F=()
+  while [[ $rest =~ $re ]]; do
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+    printf -v val '%b' "$val"            # lsblk escapes only as \xHH
+    F[$key]=${val//[[:cntrl:]]/_}
+  done
+}
+
+is_system_mount() {
+  case $1 in
+    /|'[SWAP]'|/boot|/boot/*|/efi|/usr|/usr/*|/etc|/etc/*|/home|/root|\
+    /var|/var/home|/var/lib|/var/lib/*|/var/log|/var/cache|/var/tmp|\
+    /opt|/srv|/tmp|/nix|/nix/*|/gnu/*|/sysroot|/sysroot/*|/cdrom|\
+    /run/live/*|/run/initramfs/*|/lib/live/*|/run/archiso/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Print DEV followed by all of its ancestors, one per line.
+lineage() {
+  local p
+  printf '%s\n' "$1"
+  for p in ${PARENTS[$1]:-}; do lineage "$p"; done
+}
+
+# Some lsblk builds (Alpine) ignore udev, and then show filesystem types and
+# labels to root only. Udev's database is world-readable, so ask it directly.
+udev_fill() {   # udev_fill KNAME MAJ:MIN
+  local line val file=$UDEV/data/b$2
+  [[ -r $file ]] || return 0
+  while IFS= read -r line; do
+    printf -v val '%b' "${line#*=}"      # *_ENC values are escaped as \xHH
+    val=${val//[[:cntrl:]]/_}
+    case $line in
+      E:ID_FS_TYPE=*)      FSTYPE[$1]=$val ;;
+      E:ID_FS_LABEL_ENC=*) LABEL[$1]=$val ;;
+      E:ID_FS_UUID_ENC=*)  UUID[$1]=$val ;;
+    esac
+  done <"$file"
+}
+
+# Neither lsblk nor udev knows a single filesystem: only root can probe.
+PROBE=0
+needs_probe() {
+  local k
+  (( EUID != 0 )) || return 1
+  for k in ${DEVS[@]+"${DEVS[@]}"}; do [[ -z ${FSTYPE[$k]} ]] || return 1; done
+}
+
+scan() {
+  local out line k p
+  local -a run=()
+  (( ! PROBE )) || run=(as_root)
+  out=$(${run[@]+"${run[@]}"} lsblk -P -p -o NAME,KNAME,PKNAME,MAJ:MIN,TYPE,SIZE,RM,HOTPLUG,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT) ||
+    die "lsblk failed"
+  DEVS=() NAME=() TYPE=() SIZE=() FSTYPE=() LABEL=() UUID=() MNT=()
+  PARENTS=() HOT=() SYSTEM=() HASKIDS=()
+  while IFS= read -r line; do
+    parse_pairs "$line"
+    k=${F[KNAME]:-}
+    [[ -n $k ]] || continue
+    p=${F[PKNAME]:-}
+    if [[ -n $p ]]; then PARENTS[$k]+=" $p"; HASKIDS[$p]=1; fi
+    [[ -z ${NAME[$k]:-} ]] || continue   # repeated row: one per parent
+    DEVS+=("$k")
+    NAME[$k]=${F[NAME]} TYPE[$k]=${F[TYPE]} SIZE[$k]=${F[SIZE]// /}
+    FSTYPE[$k]=${F[FSTYPE]} LABEL[$k]=${F[LABEL]} UUID[$k]=${F[UUID]}
+    MNT[$k]=${F[MOUNTPOINT]}
+    if [[ -z ${FSTYPE[$k]} ]]; then      # the key is MAJ_MIN in some versions
+      p=${F[MAJ:MIN]:-${F[MAJ_MIN]:-}}
+      udev_fill "$k" "${p// /}"
+    fi
+    if [[ ${F[RM]// /} == 1 || ${F[HOTPLUG]// /} == 1 || ${F[TRAN]} == usb ]]; then
+      HOT[$k]=1
+    fi
+  done <<<"$out"
+  # A disk that carries the running system is never "removable", even on USB/SD.
+  for k in ${DEVS[@]+"${DEVS[@]}"}; do
+    if is_system_mount "${MNT[$k]}"; then
+      while IFS= read -r p; do SYSTEM[$p]=1; done < <(lineage "$k")
+    fi
+  done
+}
+
+is_removable() {
+  local p hot=1
+  while IFS= read -r p; do
+    [[ -z ${SYSTEM[$p]:-} ]] || return 1
+    [[ -z ${HOT[$p]:-} ]] || hot=0
+  done < <(lineage "$1")
+  return $hot
+}
+
+is_filesystem() {
+  case ${FSTYPE[$1]} in
+    ''|swap|crypto_LUKS|LVM2_member|*_raid_member|zfs_member|bcache) return 1 ;;
+  esac
+  [[ -z ${HASKIDS[$1]:-} ]]     # e.g. hybrid ISOs: use the partition instead
+}
+
+# Is $1 equal to, or stacked on, $2?
+is_under() { lineage "$1" | grep -Fxq -- "$2"; }
+
+describe() {
+  local s="${NAME[$1]}  ${SIZE[$1]}  ${FSTYPE[$1]:-?}"
+  [[ -z ${LABEL[$1]} ]] || s+="  \"${LABEL[$1]}\""
+  [[ -z ${MNT[$1]} ]] || s+="  on ${MNT[$1]}"
+  printf '%s' "$s"
+}
+
+# --- choosing targets -------------------------------------------------------
+declare -a PICKED=()
+
+# Set PICKED to the device(s) a user-supplied name refers to.
+resolve() {
+  local t=$1 real k
+  PICKED=()
+  real=$(readlink -f -- "$t" 2>/dev/null) || real=$t
+  for k in ${DEVS[@]+"${DEVS[@]}"}; do
+    if [[ $t == "$k" || $t == "${NAME[$k]}" || "/dev/$t" == "$k" ||
+          ( $t == /* && $real == "$k" ) ]]; then
+      PICKED=("$k"); return
+    fi
+  done
+  for k in ${DEVS[@]+"${DEVS[@]}"}; do
+    if [[ -n ${MNT[$k]} && ( $t == "${MNT[$k]}" || $real == "${MNT[$k]}" ) ]]; then
+      PICKED=("$k"); return
+    fi
+  done
+  for k in ${DEVS[@]+"${DEVS[@]}"}; do
+    [[ $t == "${UUID[$k]}" || $t == "${LABEL[$k]}" ]] && PICKED+=("$k")
+  done
+  case ${#PICKED[@]} in
+    0) die "no such device, label, UUID or mount point: $t" ;;
+    1) ;;
+    *) for k in "${PICKED[@]}"; do msg "  $(describe "$k")"; done
+       die "'$t' is ambiguous, use the device name" ;;
+  esac
+}
+
+guard() {   # guard ACTION DEV
+  is_removable "$2" && return
+  if [[ $1 != mount && -n ${SYSTEM[$2]:-} ]]; then
+    die "refusing to $1 ${NAME[$2]}: it holds the running system"
+  fi
+  (( FORCE )) || die "${NAME[$2]} is not removable storage (use --force to $1 it anyway)"
+}
+
+# Narrow PICKED (candidates) to one, unless --all. VERB is for messages.
+choose() {
+  local verb=$1 i reply
+  (( ${#PICKED[@]} )) || die "nothing to $verb"
+  (( ${#PICKED[@]} > 1 && ! ALL )) || return 0
+  for i in "${!PICKED[@]}"; do msg "  $((i + 1))) $(describe "${PICKED[$i]}")"; done
+  [[ -t 0 && -t 2 ]] || die "several candidates; name one or use --all"
+  read -rp "$verb which? [1-${#PICKED[@]}, a=all] " reply || exit 1
+  [[ $reply == a ]] && return
+  [[ $reply =~ ^[1-9][0-9]{0,3}$ ]] && (( reply <= ${#PICKED[@]} )) || die "cancelled"
+  PICKED=("${PICKED[$((reply - 1))]}")
+}
+
+# --- backends ---------------------------------------------------------------
+BACKEND=''
+backend() {
+  [[ -z $BACKEND ]] || return 0
+  BACKEND=native
+  (( ! NATIVE )) || return 0
+  have udisksctl || return 0
+  if udisksctl status >/dev/null 2>&1; then
+    BACKEND=udisks
+    if (( EUID == 0 )) && [[ -n ${SUDO_USER:-} ]]; then
+      warn "udisksctl does not need sudo; mounts made this way belong to root"
+    fi
+  else
+    warn "udisksctl cannot reach its daemon, using mount/umount instead"
+  fi
+}
+
+as_root() {
+  if (( EUID == 0 )); then "$@"
+  elif have sudo; then sudo -- "$@"
+  elif have doas; then doas -- "$@"
+  else die "root is needed without udisksctl; install sudo/doas or run fm as root"
+  fi
+}
+
+# The person to mount for, even under sudo/doas.
+target_user() {
+  T_USER=${SUDO_USER:-${DOAS_USER:-$(id -un)}}
+  (( EUID == 0 )) || T_USER=$(id -un)
+  T_UID=$(id -u -- "$T_USER") && T_GID=$(id -g -- "$T_USER") || die "unknown user: $T_USER"
+}
+
+native_mount() {
+  local dev=$1 opts=nosuid,nodev,relatime fs label uuid base name dir n=0
+  target_user
+  fs=${FSTYPE[$dev]} label=${LABEL[$dev]} uuid=${UUID[$dev]}
+
+  # Filesystems without Unix owners would otherwise belong to root.
+  case $fs in
+    vfat)  opts+=",uid=$T_UID,gid=$T_GID,fmask=0022,dmask=0022,shortname=mixed,showexec,utf8=1,flush" ;;
+    exfat) opts+=",uid=$T_UID,gid=$T_GID,fmask=0022,dmask=0022,iocharset=utf8" ;;
+    ntfs|ntfs3|udf) opts+=",uid=$T_UID,gid=$T_GID" ;;
+    iso9660) opts+=",uid=$T_UID,gid=$T_GID,ro" ;;
+  esac
+  (( ! READONLY )) || opts+=,ro
+  [[ -z $OPTS ]] || opts+=",$OPTS"
+
+  # Same layout as udisks: /run/media/USER/LABEL, private to USER.
+  base=$MEDIA/$T_USER
+  if [[ ! -d $base ]]; then
+    as_root mkdir -p -m 0755 -- "$MEDIA" &&
+      as_root mkdir -m 0700 -- "$base" || return 1
+    as_root chown -- "$T_UID:$T_GID" "$base" || { as_root rmdir -- "$base"; return 1; }
+  fi
+  name=${label:-${uuid:-${dev##*/}}}
+  name=${name//\//_}
+  [[ $name != . && $name != .. ]] || name=_
+  dir=$base/$name
+  while [[ -e $dir || -L $dir ]]; do
+    # Reclaims an empty leftover; fails harmlessly on mounted or non-empty dirs.
+    as_root rmdir -- "$dir" 2>/dev/null && break
+    dir=$base/$name$((++n))
+  done
+
+  as_root mkdir -- "$dir" || return 1
+  if ! as_root mount -o "$opts" -- "$dev" "$dir"; then
+    as_root rmdir -- "$dir"
+    return 1
+  fi
+}
+
+native_umount() {
+  local dev=$1 dir=${MNT[$1]}
+  target_user
+  as_root umount -- "$dir" || return 1
+  case $dir in
+    "$MEDIA/$T_USER"/*) as_root rmdir -- "$dir" 2>/dev/null ;;
+  esac
+  return 0
+}
+
+do_mount() {
+  local dev=$1 opts=$OPTS
+  if [[ -n ${MNT[$dev]} ]]; then
+    msg "${NAME[$dev]} is already mounted"
+    printf '%s\n' "${MNT[$dev]}"
+    return
+  fi
+  if [[ ${FSTYPE[$dev]} == crypto_LUKS ]]; then
+    warn "${NAME[$dev]} is encrypted; unlock it first: udisksctl unlock -b ${NAME[$dev]}" \
+         "(or: cryptsetup open ${NAME[$dev]} NAME)"
+    return 1
+  fi
+  backend
+  if [[ $BACKEND == udisks ]]; then
+    (( ! READONLY )) || opts=ro${opts:+,$opts}
+    udisksctl mount -b "$dev" ${opts:+-o "$opts"} >/dev/null
+  else
+    native_mount "$dev"
+  fi || { warn "could not mount ${NAME[$dev]}"; return 1; }
+  scan
+  [[ -n ${MNT[$dev]:-} ]] || { warn "${NAME[$dev]} did not stay mounted"; return 1; }
+  msg "mounted $(describe "$dev")"
+  printf '%s\n' "${MNT[$dev]}"
+}
+
+do_umount() {
+  local dev=$1 tries=0 dir
+  backend
+  # A device can be mounted more than once; lsblk reports one at a time.
+  while [[ -n ${MNT[$dev]:-} ]]; do
+    if is_system_mount "${MNT[$dev]}"; then
+      warn "refusing to unmount ${MNT[$dev]}"
+      return 1
+    fi
+    if (( tries++ >= 16 )); then
+      warn "${NAME[$dev]} is still mounted on ${MNT[$dev]}"
+      return 1
+    fi
+    if [[ $BACKEND == udisks ]]; then
+      dir=${MNT[$dev]}
+      udisksctl unmount -b "$dev" >/dev/null && {
+        # udisks leaves directories it did not create, e.g. from --native.
+        [[ $dir != "$MEDIA"/*/* ]] || rmdir -- "$dir" 2>/dev/null || :
+      }
+    else
+      native_umount "$dev"
+    fi || {
+      warn "could not unmount ${NAME[$dev]}; if it is busy, see: fuser -vm '${MNT[$dev]}'"
+      return 1
+    }
+    scan
+  done
+  msg "unmounted ${NAME[$dev]:-$dev}"
+}
+
+do_eject() {
+  local disk=$1 k name=${NAME[$1]} ctl
+  local -a kids=("${DEVS[@]}")
+  for k in "${kids[@]}"; do
+    [[ -n ${MNT[$k]:-} ]] && is_under "$k" "$disk" || continue
+    do_umount "$k" || return 1
+  done
+  for k in "${DEVS[@]}"; do      # open LUKS/LVM/RAID may still hold dirty state
+    if [[ $k != "$disk" && ${TYPE[$k]} != part ]] && is_under "$k" "$disk"; then
+      warn "${NAME[$k]} (${TYPE[$k]}) is still active on $name; close it before unplugging"
+      return 1
+    fi
+  done
+  backend
+  if [[ $BACKEND == udisks ]]; then
+    udisksctl power-off -b "$disk" >/dev/null
+  else
+    sync
+    ctl=$SYSFS/block/${disk##*/}/device/delete
+    [[ -e $ctl ]] && printf '1\n' | as_root tee "$ctl" >/dev/null
+  fi && { msg "powered off $name, safe to remove"; return; }
+  # Normal for SD cards and optical drives, which have no power control.
+  msg "$name is fully unmounted and safe to remove (it could not be powered off)"
+}
+
+# --- commands ---------------------------------------------------------------
+cmd_list() {
+  local k state shown=0
+  (( $# == 0 )) || die "list takes no arguments"
+  for k in ${DEVS[@]+"${DEVS[@]}"}; do
+    if (( ! ALL )); then
+      is_removable "$k" && [[ ${SIZE[$k]} != 0B ]] || continue   # 0B: empty reader
+    fi
+    (( shown++ )) || printf '%-18s %-5s %7s  %-11s %-16s %s\n' DEVICE TYPE SIZE FSTYPE LABEL MOUNTED
+    state=${MNT[$k]:--}
+    [[ ${FSTYPE[$k]} != crypto_LUKS || -n ${HASKIDS[$k]:-} ]] || state='(locked)'
+    printf '%-18s %-5s %7s  %-11s %-16s %s\n' "${NAME[$k]}" "${TYPE[$k]}" \
+      "${SIZE[$k]}" "${FSTYPE[$k]:--}" "${LABEL[$k]:--}" "$state"
+  done
+  if (( ! shown )); then msg "no removable storage found"
+  elif needs_probe; then msg "(run 'sudo fm' to see filesystems and labels)"
+  fi
+}
+
+cmd_mount() {
+  local t k rc=0
+  local -a todo=() found
+  if (( $# )); then
+    for t; do
+      resolve "$t"; t=${PICKED[0]}
+      guard mount "$t"
+      if [[ -n ${HASKIDS[$t]:-} && -z ${MNT[$t]} ]]; then   # disk: its filesystems
+        found=()
+        for k in "${DEVS[@]}"; do
+          is_under "$k" "$t" && is_filesystem "$k" && found+=("$k")
+        done
+        (( ${#found[@]} )) || die "no mountable filesystem on ${NAME[$t]}"
+        todo+=("${found[@]}")
+      else
+        todo+=("$t")
+      fi
+    done
+  else
+    PICKED=()
+    for k in ${DEVS[@]+"${DEVS[@]}"}; do
+      [[ -z ${MNT[$k]} ]] && is_filesystem "$k" && is_removable "$k" && PICKED+=("$k")
+    done
+    choose mount
+    todo=("${PICKED[@]}")
+  fi
+  for k in "${todo[@]}"; do do_mount "$k" || rc=1; done
+  return $rc
+}
+
+cmd_umount() {
+  local t k rc=0
+  local -a todo=() found
+  if (( $# )); then
+    for t; do
+      resolve "$t"; t=${PICKED[0]}
+      guard unmount "$t"
+      found=()
+      for k in "${DEVS[@]}"; do
+        [[ -n ${MNT[$k]} ]] && is_under "$k" "$t" && found+=("$k")
+      done
+      (( ${#found[@]} )) || die "${NAME[$t]} is not mounted"
+      todo+=("${found[@]}")
+    done
+  else
+    PICKED=()
+    for k in ${DEVS[@]+"${DEVS[@]}"}; do
+      [[ -n ${MNT[$k]} ]] && is_removable "$k" && PICKED+=("$k")
+    done
+    choose unmount
+    todo=("${PICKED[@]}")
+  fi
+  for k in "${todo[@]}"; do do_umount "$k" || rc=1; done
+  return $rc
+}
+
+cmd_eject() {
+  local t k rc=0
+  local -a todo=()
+  if (( $# )); then
+    for t; do
+      resolve "$t"
+      t=$(lineage "${PICKED[0]}" | tail -n 1)    # the whole disk
+      guard eject "$t"
+      todo+=("$t")
+    done
+  else
+    PICKED=()
+    for k in ${DEVS[@]+"${DEVS[@]}"}; do
+      [[ -z ${PARENTS[$k]:-} && ${SIZE[$k]} != 0B ]] && is_removable "$k" && PICKED+=("$k")
+    done
+    choose eject
+    todo=("${PICKED[@]}")
+  fi
+  for k in "${todo[@]}"; do
+    [[ -n ${NAME[$k]:-} ]] || continue           # same disk named twice
+    do_eject "$k" || rc=1
+    scan
+  done
+  return $rc
+}
+
+main() {
+  local cmd=''
+  local -a args=()
+  while (( $# )); do
+    case $1 in
+      -a|--all) ALL=1 ;;
+      -r|--read-only) READONLY=1 ;;
+      -f|--force) FORCE=1 ;;
+      --native) NATIVE=1 ;;
+      -o|--options) (( $# > 1 )) || die "$1 needs a value"; OPTS+=${OPTS:+,}$2; shift ;;
+      --options=*) OPTS+=${OPTS:+,}${1#*=} ;;
+      -h|--help) usage; exit ;;
+      -V|--version) echo "fm $VERSION"; exit ;;
+      --) shift; args+=("$@"); break ;;
+      -?*) die "unknown option: $1 (see fm --help)" ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  if (( ${#args[@]} )); then cmd=${args[0]}; args=("${args[@]:1}"); fi
+  case ${cmd:-list} in
+    list|ls) cmd=cmd_list ;;
+    mount|m) cmd=cmd_mount ;;
+    umount|unmount|u) cmd=cmd_umount ;;
+    eject|e) cmd=cmd_eject ;;
+    help) usage; exit ;;
+    *) die "unknown command: $cmd (see fm --help)" ;;
+  esac
+  have lsblk || die "lsblk not found (install util-linux)"
+  scan
+  # Labels are accepted as targets by every command; only list stays rootless.
+  if [[ $cmd != cmd_list ]] && needs_probe; then PROBE=1; scan; fi
+  "$cmd" ${args[@]+"${args[@]}"}
+}
+
+main "$@"

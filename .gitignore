@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+._*
+
+# Editors
+*.swp
+*~
+.idea/
+.vscode/
+
+# Disk images used for testing in a VM
+*.iso
+*.img
+*.qcow2
+
+# Logs
+*.log
