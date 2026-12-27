@@ -4,7 +4,7 @@
 # Paths of mounted filesystems go to stdout, everything else to stderr.
 set -uo pipefail
 
-VERSION=0.1.0
+VERSION=0.2.0
 SYSFS=${FM_SYSFS:-/sys}        # overridable for the test suite
 MEDIA=${FM_MEDIA:-/run/media}
 UDEV=${FM_UDEV:-/run/udev}
@@ -21,12 +21,17 @@ usage() {
 fm - fast mount for removable storage
 
 Usage:
-  fm [list] [-a]              list removable storage (-a: every block device)
+  fm [-a]                     browse removable storage interactively
+  fm list [-a]                print it (-a: every block device)
   fm mount  [TARGET...]       mount; with no target, the only candidate (or ask)
   fm umount [TARGET...]       unmount
   fm eject  [TARGET...]       unmount everything on the drive and power it off
 
 Aliases: ls=list, m=mount, u=unmount=umount, e=eject
+
+Interactive keys: j/k or arrows move, m mounts, u unmounts, e ejects,
+q quits. On a whole disk, m and u act on all of its partitions; e always
+ejects the whole drive.
 
 TARGET is a device (sdb1, /dev/sdb1), a whole disk (sdb), a label, a UUID or
 a mount point.
@@ -377,22 +382,147 @@ do_eject() {
 }
 
 # --- commands ---------------------------------------------------------------
-cmd_list() {
-  local k state shown=0
-  (( $# == 0 )) || die "list takes no arguments"
+# Set CELLS to the table cells of a device, or to the header without one.
+device_cells() {
+  local k=${1:-} state
+  if [[ -z $k ]]; then CELLS=(DEVICE TYPE SIZE FSTYPE LABEL MOUNTED); return; fi
+  state=${MNT[$k]:--}
+  [[ ${FSTYPE[$k]} != crypto_LUKS || -n ${HASKIDS[$k]:-} ]] || state='(locked)'
+  CELLS=("${NAME[$k]}" "${TYPE[$k]}" "${SIZE[$k]}" "${FSTYPE[$k]:--}" "${LABEL[$k]:--}" "$state")
+}
+
+# Set WIDTH so that every column just fits the header and ROWS.
+measure() {
+  local k i
+  WIDTH=(0 0 0 0 0 0)
+  for k in '' ${ROWS[@]+"${ROWS[@]}"}; do
+    device_cells "$k"
+    for i in "${!CELLS[@]}"; do
+      (( ${#CELLS[$i]} <= WIDTH[i] )) || WIDTH[$i]=${#CELLS[$i]}
+    done
+  done
+}
+
+# Set ROW to one table line. (printf pads by bytes, which breaks "Ünï".)
+device_row() {
+  local i pad
+  device_cells "${1:-}"
+  ROW=''
+  for i in 0 1 2 3 4; do
+    printf -v pad '%*s' $((WIDTH[i] - ${#CELLS[$i]} + 2)) ''
+    ROW+=${CELLS[$i]}$pad
+  done
+  ROW+=${CELLS[5]}
+}
+
+# Set ROWS to the devices worth showing.
+visible() {
+  local k
+  ROWS=()
   for k in ${DEVS[@]+"${DEVS[@]}"}; do
     if (( ! ALL )); then
       is_removable "$k" && [[ ${SIZE[$k]} != 0B ]] || continue   # 0B: empty reader
     fi
-    (( shown++ )) || printf '%-18s %-5s %7s  %-11s %-16s %s\n' DEVICE TYPE SIZE FSTYPE LABEL MOUNTED
-    state=${MNT[$k]:--}
-    [[ ${FSTYPE[$k]} != crypto_LUKS || -n ${HASKIDS[$k]:-} ]] || state='(locked)'
-    printf '%-18s %-5s %7s  %-11s %-16s %s\n' "${NAME[$k]}" "${TYPE[$k]}" \
-      "${SIZE[$k]}" "${FSTYPE[$k]:--}" "${LABEL[$k]:--}" "$state"
+    ROWS+=("$k")
   done
-  if (( ! shown )); then msg "no removable storage found"
-  elif needs_probe; then msg "(run 'sudo fm' to see filesystems and labels)"
+}
+
+cmd_list() {
+  local k
+  (( $# == 0 )) || die "list takes no arguments"
+  visible
+  (( ${#ROWS[@]} )) || { msg "no removable storage found"; return; }
+  measure
+  for k in '' "${ROWS[@]}"; do device_row "$k"; printf '%s\n' "$ROW"; done
+  ! needs_probe || msg "(run 'sudo fm' to see filesystems and labels)"
+}
+
+# --- interactive view -------------------------------------------------------
+UI_STTY=''
+ui_end() {
+  printf '\e[?7h\e[?25h\e[?1049l'
+  stty "$UI_STTY"
+}
+
+# Draw ROWS with line CUR selected and NOTE below; skips identical frames.
+ui_draw() {
+  local frame='' i height top=0 line
+  height=$(stty size); height=${height%% *}
+  (( height > 0 )) || height=24          # serial consoles do not know their size
+  height=$((height - 9))
+  (( height > 0 )) || height=1
+  (( CUR < height )) || top=$((CUR - height + 1))
+  if (( ${#ROWS[@]} )); then
+    measure
+    device_row
+    frame+=$'\e[1m'"  $ROW"$'\e[0m\e[K\n'
+    for (( i = top; i < ${#ROWS[@]} && i < top + height; i++ )); do
+      device_row "${ROWS[$i]}"
+      if (( i == CUR )); then frame+=$'\e[7m'"> $ROW"$'\e[0m\e[K\n'
+      else frame+="  $ROW"$'\e[K\n'; fi
+    done
+  else
+    frame+=$'  No removable storage. Plug a drive in and it will show up here.\e[K\n'
   fi
+  frame+=$'\e[K\n  j/k move   m mount   u unmount   e eject   q quit\e[K\n\e[K\n'
+  i=0
+  while IFS= read -r line && (( i++ < 4 )); do frame+="  $line"$'\e[K\n'; done <<<"$NOTE"
+  [[ $frame != "$FRAME" ]] || return 0
+  FRAME=$frame
+  printf '\e[H%s\e[J' "$frame"
+}
+
+ui_refresh() {   # rescan, keeping the same device selected
+  local i sel=${ROWS[$CUR]:-}
+  scan
+  visible
+  for i in "${!ROWS[@]}"; do
+    [[ ${ROWS[$i]} != "$sel" ]] || { CUR=$i; return; }
+  done
+  (( CUR < ${#ROWS[@]} )) || CUR=$(( ${#ROWS[@]} ? ${#ROWS[@]} - 1 : 0 ))
+}
+
+ui_do() {   # ui_do COMMAND MESSAGE
+  local k=${ROWS[$CUR]:-}
+  [[ -n $k ]] || return 0
+  # The cursor stays here in case sudo or polkit asks for a password.
+  printf '  %s %s...\e[K\n\e[?25h' "$2" "${NAME[$k]}"
+  # A subshell, because commands may exit; it rescans as the drive may be gone.
+  NOTE=$( { scan; if needs_probe; then PROBE=1; scan; fi; "$1" "$k"; } 2>&1 >/dev/null )
+  printf '\e[?25l'
+  FRAME=''
+  ui_refresh
+}
+
+cmd_ui() {
+  local key rest rc
+  CUR=0 NOTE='' FRAME='' ROWS=()
+  UI_STTY=$(stty -g) || die "cannot control the terminal"
+  trap ui_end EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  trap 'FRAME=' WINCH
+  stty -echo
+  printf '\e[?1049h\e[?25l\e[?7l'        # alternate screen, no cursor, no wrap
+  visible
+  while :; do
+    ui_draw
+    rc=0; IFS= read -rsn1 -t 2 key || rc=$?
+    if (( rc > 128 )); then ui_refresh; continue; fi    # timeout: look for new drives
+    (( rc == 0 )) || return 0                           # terminal went away
+    if [[ $key == $'\e' ]]; then
+      rest=''; IFS= read -rsn2 -t 0.05 rest
+      case $rest in '[A'|OA) key=k ;; '[B'|OB) key=j ;; *) continue ;; esac
+    fi
+    case $key in
+      j) (( CUR + 1 >= ${#ROWS[@]} )) || CUR=$((CUR + 1)) ;;
+      k) (( CUR == 0 )) || CUR=$((CUR - 1)) ;;
+      m) ui_do cmd_mount Mounting ;;
+      u) ui_do cmd_umount Unmounting ;;
+      e) ui_do cmd_eject Ejecting ;;
+      q) return 0 ;;
+    esac
+  done
 }
 
 cmd_mount() {
@@ -497,7 +627,12 @@ main() {
     shift
   done
   if (( ${#args[@]} )); then cmd=${args[0]}; args=("${args[@]:1}"); fi
-  case ${cmd:-list} in
+  if [[ -z $cmd ]]; then
+    # Scripts and pipes get the plain list.
+    if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]]; then cmd=ui; else cmd=list; fi
+  fi
+  case $cmd in
+    ui) cmd=cmd_ui ;;
     list|ls) cmd=cmd_list ;;
     mount|m) cmd=cmd_mount ;;
     umount|unmount|u) cmd=cmd_umount ;;
@@ -507,8 +642,8 @@ main() {
   esac
   have lsblk || die "lsblk not found (install util-linux)"
   scan
-  # Labels are accepted as targets by every command; only list stays rootless.
-  if [[ $cmd != cmd_list ]] && needs_probe; then PROBE=1; scan; fi
+  # Labels are accepted as targets by every command; only listing stays rootless.
+  if [[ $cmd != cmd_list && $cmd != cmd_ui ]] && needs_probe; then PROBE=1; scan; fi
   "$cmd" ${args[@]+"${args[@]}"}
 }
 

@@ -4,7 +4,8 @@ Fast mount for removable storage on Linux. One Bash script around `lsblk`,
 `udisksctl`, `mount` and `umount`.
 
 ```
-fm                 list removable storage
+fm                 browse removable storage interactively
+fm list            just print it (also what plain fm does in a pipe or script)
 fm mount           mount the stick you just plugged in (asks if there are several)
 fm mount BACKUP    by label, UUID or device (sdb1, /dev/sdb1, or sdb for the whole disk)
 fm umount          unmount it
@@ -13,6 +14,19 @@ cd "$(fm m)"       stdout is only the mount path
 ```
 
 Short forms: `m`, `u`, `e`, `ls`. See `fm --help` for options.
+
+## Interactive view
+
+| Key | Action |
+|---|---|
+| `j` / `k`, or arrows | move down / up |
+| `m` | mount the selected device |
+| `u` | unmount it |
+| `e` | eject: unmount the whole drive it is on and power it off |
+| `q` | quit |
+
+On a whole disk, `m` and `u` act on all of its partitions. Drives appear and
+disappear by themselves as you plug and unplug them.
 
 ## Install
 
@@ -45,3 +59,4 @@ If `udisksctl` is missing, or its daemon is unreachable, fm does the same job it
 ## Tests
 
 `tests/run.sh` runs fm against stub commands; it needs no root and touches no devices.
+The tests of the interactive view need `python3`.

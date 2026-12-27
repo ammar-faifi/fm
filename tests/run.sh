@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Runs fm against stub system commands. Needs no root and touches no devices.
+# run.sh runs every part in parallel; run.sh cli|ui1|ui2 runs one.
 set -u
+if [ $# = 0 ]; then
+  pids=() rc=0
+  for part in cli ui1 ui2; do "$BASH" "$0" $part & pids+=($!); done
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  exit $rc
+fi
+PART=$1
 FM=$(cd "$(dirname "$0")/.." && pwd)/fm
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 export STATE=$W/state FM_SYSFS=$W/sys FM_MEDIA=$W/media FM_UDEV=$W/udev
@@ -71,9 +79,12 @@ hasnt() { [[ $1 != *"$2"* ]]; }
 log() { cat "$STATE/log"; }
 ME=$(id -un)
 
+if [ "$PART" = cli ]; then
+
 reset; stick; fm
 ok "list shows the stick" has "$OUT" /dev/sdb1
 ok "list hides internal disks" hasnt "$OUT" /dev/sda
+ok "columns fit their contents" has "$OUT" "/dev/sdb1  part  8G    vfat    STICK  -"
 fm list -a; ok "list -a shows everything" has "$OUT" /dev/sda2
 reset; fm mount; ok "nothing to mount fails" eq $RC 1
 
@@ -166,5 +177,38 @@ reset; stick ''; fm --native mount; ok "no label uses the UUID" eq "$OUT" "$D/AA
 fm bogus; ok "unknown command" eq $RC 1
 fm mount nosuch; ok "unknown target" has "$ERR" "no such"
 
-echo "$PASS passed, $FAIL failed"
+# Interactive view: plain fm on a terminal
+elif ! command -v python3 >/dev/null; then
+  echo "$PART: skipped, needs python3"; exit 0
+else
+  T=$(dirname "$FM")/tests/on_tty.py
+  ui() { OUT=$(PATH="$W/bin:$PATH" python3 "$T" "$1" "$BASH" "$FM" "${@:2}" 2>"$STATE/err"); RC=$?; ERR=''; LAST=${OUT##*$'\e[H'}; }
+  mnts() { cut -f1 "$STATE/mnt" | tail -n +2 | tr '\n' ' '; }
+  if [ "$PART" = ui1 ]; then
+  reset; stick; stick2; ui q
+  ok "q quits and restores the screen" test $RC = 0 -a "${OUT%$'\e[?1049l'*}" != "$OUT"
+  ok "starts on the first device" has "$OUT" "> /dev/sdb "
+  TTY_ROWS=0 ui '~q'
+  ok "unknown terminal size still shows every row" has "$LAST" /dev/sdc1
+  ui jmq;  ok "j then m mounts the second row" eq "$RC:$(mnts)" "0:/dev/sdb1 "
+  ok "shows what happened" has "$LAST" "mounted /dev/sdb1"
+  ui juq;  ok "u unmounts" eq "$RC:$(mnts)" "0:"
+  ui juq;  ok "an error is shown, not fatal" test $RC = 0 -a "${LAST/not mounted/}" != "$LAST"
+  ui jjjkmq; ok "k moves up" eq "$(mnts)" "/dev/sdc1 "
+  reset; stick; stick2; ui $'kjjjjjjmq'; ok "stops at both ends" eq "$(mnts)" "/dev/sdc1 "
+  reset; stick; stick2; ui $'\e[B\e[B\e[B\e[Amq'; ok "arrow keys" eq "$(mnts)" "/dev/sdc1 "
+  else
+  reset; stick; ui mq;     ok "m on a disk mounts its partitions" eq "$(mnts)" "/dev/sdb1 "
+  reset; stick; stick2; ui jmeq
+  ok "e on a partition unmounts and ejects its drive" eq "$RC:$(mnts):$(log | grep -c 'power-off -b /dev/sdb$')" "0::1"
+  ok "e leaves other drives alone" hasnt "$(log)" "power-off -b /dev/sdc"
+  reset; ui eq -a -f;      ok "e refuses the system disk" test "${LAST/refusing/}" != "$LAST" -a "$(log | grep -c power-off)" = 0
+  reset; ui jkmueq;         ok "empty list is harmless" test $RC = 0 -a "${OUT/No removable/}" != "$OUT"
+  reset; ui $'\x03';      ok "Ctrl-C restores the screen" test $RC = 130 -a "${OUT%$'\e[?1049l'*}" != "$OUT"
+  reset; (sleep 1; stick) & ui '~q'; wait; ok "new drives appear by themselves" has "$LAST" /dev/sdb1
+  reset; stick; ui q list; ok "fm list stays non-interactive" hasnt "$OUT" $'\e['
+  fi
+fi
+
+echo "$PART: $PASS passed, $FAIL failed"
 (( FAIL == 0 ))
