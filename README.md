@@ -25,10 +25,19 @@ Disks show their vendor and model, partitions their label.
 | `m` | mount the selected device |
 | `u` | unmount it |
 | `e` | eject: unmount the whole drive it is on and power it off |
+| `c` | go there: mount if needed, quit, and `cd` to it |
 | `q` | quit |
 
 On a whole disk, `m` and `u` act on all of its partitions. Drives appear and
 disappear by themselves as you plug and unplug them.
+
+For `c` to change your shell's directory, add this to `~/.bashrc` or `~/.zshrc`:
+
+```
+eval "$(fm init)"
+```
+
+Without it, `c` quits and prints the `cd` command instead.
 
 ## Install
 

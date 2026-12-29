@@ -212,7 +212,26 @@ else
   ok "e on a partition unmounts and ejects its drive" eq "$RC:$(mnts):$(log | grep -c 'power-off -b /dev/sdb$')" "0::1"
   ok "e leaves other drives alone" hasnt "$(log)" "power-off -b /dev/sdc"
   reset; ui eq -a -f;      ok "e refuses the system disk" test "${LAST/refusing/}" != "$LAST" -a "$(log | grep -c power-off)" = 0
-  reset; ui jkmueq;         ok "empty list is harmless" test $RC = 0 -a "${OUT/No removable/}" != "$OUT"
+  # c: go to the mount point, through the shell function from `fm init`
+  ln -s "$FM" "$W/bin/fm"
+  go() { # go KEYS SHELL...
+    OUT=$(cd / && PATH="$W/bin:$PATH" python3 "$T" "$1" "${@:2}" -c 'eval "$(fm init)"; fm --native; echo "rc=$? pwd=$PWD="' 2>&1); RC=$?; ERR=''; LAST=${OUT##*$'\e[H'}
+  }
+  D=$FM_MEDIA/$ME
+  reset; stick 'My\x20$tick'; stick2; go jc "$BASH" --norc
+  ok "c mounts and changes directory (bash)" has "$OUT" "rc=0 pwd=$D/My \$tick="
+  go jc "$BASH" --norc; ok "c on a mounted device" has "$OUT" "pwd=$D/My \$tick="
+  go jjc "$BASH" --norc; ok "c on a disk with one partition" has "$OUT" "pwd=$D/TWO="
+  go gq "$BASH" --norc; ok "q stays put, g does nothing" has "$OUT" "rc=0 pwd=/="
+  if command -v zsh >/dev/null; then
+    go jc zsh -f; ok "c changes directory (zsh)" has "$OUT" "rc=0 pwd=$D/My \$tick="
+  fi
+  ui jc --native; ok "without fm init, c prints the command" test $RC = 0 -a "${LAST/cd *My/}" != "$LAST" -a "${LAST/fm init/}" != "$LAST"
+  reset; stick; dev /dev/sdb2 /dev/sdb part 1G 1 1 '' ext4 B B-2; go cq "$BASH" --norc
+  ok "c on a disk with several partitions asks to pick" test "${OUT/several partitions/}" != "$OUT" -a "${OUT%pwd=/=*}" != "$OUT"
+  reset; stick; touch "$STATE/failmount"; go jcq "$BASH" --norc
+  ok "c stays open when mounting fails" test "${OUT/could not mount/}" != "$OUT" -a "${OUT%pwd=/=*}" != "$OUT"
+  reset; ui jkcmueq;         ok "empty list is harmless" test $RC = 0 -a "${OUT/No removable/}" != "$OUT"
   reset; ui $'\x03';      ok "Ctrl-C restores the screen" test $RC = 130 -a "${OUT%$'\e[?1049l'*}" != "$OUT"
   reset; (sleep 1; stick) & ui '~q'; wait; ok "new drives appear by themselves" has "$LAST" /dev/sdb1
   reset; stick; ui q list; ok "fm list stays non-interactive" hasnt "$OUT" $'\e['

@@ -29,11 +29,14 @@ Usage:
   fm mount  [TARGET...]       mount; with no target, the only candidate (or ask)
   fm umount [TARGET...]       unmount
   fm eject  [TARGET...]       unmount everything on the drive and power it off
+  fm init                     print the shell function behind the c key; put
+                              eval "$(fm init)" in your ~/.bashrc or ~/.zshrc
 
 Aliases: ls=list, m=mount, u=unmount=umount, e=eject
 
 Interactive keys: j/k or arrows move, m mounts, u unmounts, e ejects,
-q quits. On a whole disk, m and u act on all of its partitions; e always
+c goes there (mounts if needed, quits, and changes directory), q quits.
+On a whole disk, m and u act on all of its partitions; e always
 ejects the whole drive.
 
 TARGET is a device (sdb1, /dev/sdb1), a whole disk (sdb), a label, a UUID or
@@ -484,7 +487,7 @@ ui_draw() {
   else
     frame+=$'  No removable storage. Plug a drive in and it will show up here.\e[K\n'
   fi
-  frame+=$'\e[K\n  j/k move   m mount   u unmount   e eject   q quit\e[K\n\e[K\n'
+  frame+=$'\e[K\n  j/k move   m mount   u unmount   e eject   c go there   q quit\e[K\n\e[K\n'
   i=0
   while IFS= read -r line && (( i++ < 4 )); do frame+="  $line"$'\e[K\n'; done <<<"$NOTE"
   [[ $frame != "$FRAME" ]] || return 0
@@ -502,8 +505,8 @@ ui_refresh() {   # rescan, keeping the same device selected
   (( CUR < ${#ROWS[@]} )) || CUR=$(( ${#ROWS[@]} ? ${#ROWS[@]} - 1 : 0 ))
 }
 
-ui_do() {   # ui_do COMMAND MESSAGE
-  local k=${ROWS[$CUR]:-}
+ui_do() {   # ui_do COMMAND MESSAGE [DEV]
+  local k=${3:-${ROWS[$CUR]:-}}
   [[ -n $k ]] || return 0
   # The cursor stays here in case sudo or polkit asks for a password.
   printf '  %s %s...\e[K\n\e[?25h' "$2" "${NAME[$k]}"
@@ -514,9 +517,52 @@ ui_do() {   # ui_do COMMAND MESSAGE
   ui_refresh
 }
 
+# Set GO to the mount point of the selected device, mounting it if needed.
+ui_go() {
+  local k dev=${ROWS[$CUR]:-}
+  local -a leaves=()
+  [[ -n $dev ]] || return 1
+  if [[ -z ${MNT[$dev]} && -n ${HASKIDS[$dev]:-} ]]; then   # a disk: its only partition
+    for k in "${DEVS[@]}"; do
+      [[ -z ${HASKIDS[$k]:-} ]] && is_under "$k" "$dev" && leaves+=("$k")
+    done
+    if (( ${#leaves[@]} != 1 )); then
+      NOTE="${NAME[$dev]} has several partitions; select one of them"
+      return 1
+    fi
+    dev=${leaves[0]}
+  fi
+  [[ -n ${MNT[$dev]} ]] || ui_do cmd_mount Mounting "$dev"
+  GO=${MNT[$dev]:-}
+  [[ -n $GO ]]
+}
+
+# A process cannot change its parent's directory, so `fm init` provides a shell
+# function that reads the destination from $FM_CD_FILE and does the cd itself.
+cmd_init() {
+  cat <<'INIT'
+fm() {
+  local f d rc
+  f=$(mktemp) || return
+  FM_CD_FILE=$f command fm "$@"
+  rc=$?
+  d=$(command cat "$f")
+  command rm -f "$f"
+  [ -z "$d" ] || \cd "$d" || return
+  return $rc
+}
+INIT
+}
+
+deliver_go() {
+  if [[ -n ${FM_CD_FILE:-} ]]; then printf '%s' "$GO" >"$FM_CD_FILE"; return; fi
+  printf 'cd %q\n' "$GO"
+  msg "(to go there automatically, add this to ~/.bashrc or ~/.zshrc: eval \"\$(fm init)\")"
+}
+
 cmd_ui() {
   local key rest rc
-  CUR=0 NOTE='' FRAME='' ROWS=()
+  CUR=0 NOTE='' FRAME='' GO='' ROWS=()
   UI_STTY=$(stty -g) || die "cannot control the terminal"
   trap ui_end EXIT
   trap 'exit 130' INT
@@ -540,9 +586,13 @@ cmd_ui() {
       m) ui_do cmd_mount Mounting ;;
       u) ui_do cmd_umount Unmounting ;;
       e) ui_do cmd_eject Ejecting ;;
+      c) ! ui_go || break ;;
       q) return 0 ;;
     esac
   done
+  trap - EXIT
+  ui_end
+  deliver_go
 }
 
 cmd_mount() {
@@ -658,6 +708,7 @@ main() {
     umount|unmount|u) cmd=cmd_umount ;;
     eject|e) cmd=cmd_eject ;;
     help) usage; exit ;;
+    init) cmd_init; exit ;;
     *) die "unknown command: $cmd (see fm --help)" ;;
   esac
   have lsblk || die "lsblk not found (install util-linux)"
