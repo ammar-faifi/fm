@@ -84,8 +84,17 @@ if [ "$PART" = cli ]; then
 reset; stick; fm
 ok "list shows the stick" has "$OUT" /dev/sdb1
 ok "list hides internal disks" hasnt "$OUT" /dev/sda
-ok "columns fit their contents" has "$OUT" "/dev/sdb1  part  8G    vfat    STICK  -"
+ok "columns fit their contents" has "$OUT" "/dev/sdb1  part  8G    vfat    STICK        -"
 fm list -a; ok "list -a shows everything" has "$OUT" /dev/sda2
+model() { # model KNAME VENDOR MODEL
+  sed "s#^\\(.* KNAME=\"$1\".*\\)\$#\\1 VENDOR=\"$2\" MODEL=\"$3\"#" "$STATE/devs" > "$STATE/d2"; mv "$STATE/d2" "$STATE/devs"
+}
+reset; stick ''; stick2; model /dev/sdb 'KIOXIA  ' 'TransMemory     '; model /dev/sdc ATA 'Samsung SSD'; fm
+ok "disk row shows vendor and model" has "$OUT" "-       KIOXIA TransMemory  -"
+ok "ATA is not a vendor" test "${OUT/ATA/}" = "$OUT" -a "${OUT/Samsung SSD/}" != "$OUT"
+fm mount; ok "picker names the drive of unlabelled partitions" has "$ERR" "/dev/sdb1  8G  vfat  (KIOXIA TransMemory)"
+reset; stick; model /dev/sdb Acme 'ACME Stick'; fm; ok "vendor is not repeated" hasnt "$OUT" "Acme"
+reset; stick; model /dev/sdb 0x1af4 ''; fm; ok "raw vendor IDs are hidden" hasnt "$OUT" 0x
 reset; fm mount; ok "nothing to mount fails" eq $RC 1
 
 reset; stick; fm mount

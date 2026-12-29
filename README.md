@@ -17,6 +17,8 @@ Short forms: `m`, `u`, `e`, `ls`. See `fm --help` for options.
 
 ## Interactive view
 
+Disks show their vendor and model, partitions their label.
+
 | Key | Action |
 |---|---|
 | `j` / `k`, or arrows | move down / up |
@@ -60,3 +62,8 @@ If `udisksctl` is missing, or its daemon is unreachable, fm does the same job it
 
 `tests/run.sh` runs fm against stub commands; it needs no root and touches no devices.
 The tests of the interactive view need `python3`.
+
+## License
+
+fm is free software under the [GNU Affero General Public License v3.0 or later](LICENSE)
+(SPDX: `AGPL-3.0-or-later`).

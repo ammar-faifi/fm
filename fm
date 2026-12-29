@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # fm - fast mount for removable storage.
+# Copyright (C) 2026 ammar-faifi
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
 # Uses udisksctl when it works, otherwise mimics it with lsblk/mount/umount/mkdir.
 # Paths of mounted filesystems go to stdout, everything else to stderr.
 set -uo pipefail
@@ -51,7 +54,7 @@ USAGE
 # --- device table -----------------------------------------------------------
 # Rows are keyed by KNAME (e.g. /dev/sdb1, /dev/dm-0).
 declare -a DEVS=()
-declare -A NAME TYPE SIZE FSTYPE LABEL UUID MNT PARENTS HOT SYSTEM HASKIDS
+declare -A NAME TYPE SIZE FSTYPE LABEL UUID MNT MODEL PARENTS HOT SYSTEM HASKIDS
 
 # Parse one line of `lsblk -P` into the associative array F. Never eval it:
 # labels are controlled by whoever formatted the stick.
@@ -108,13 +111,24 @@ needs_probe() {
   for k in ${DEVS[@]+"${DEVS[@]}"}; do [[ -z ${FSTYPE[$k]} ]] || return 1; done
 }
 
+set_model() {   # set_model KNAME VENDOR MODEL
+  local vendor model
+  read -r vendor <<<"$2"                 # both can be padded with blanks
+  read -r model <<<"$3"
+  # "ATA" is a bus and 0x1af4 an ID; some models already start with the vendor.
+  [[ $vendor != ATA && $vendor != 0x* && ${model,,} != "${vendor,,}"* ]] || vendor=''
+  model="$vendor $model"
+  read -r model <<<"$model"
+  MODEL[$1]=$model
+}
+
 scan() {
   local out line k p
   local -a run=()
   (( ! PROBE )) || run=(as_root)
-  out=$(${run[@]+"${run[@]}"} lsblk -P -p -o NAME,KNAME,PKNAME,MAJ:MIN,TYPE,SIZE,RM,HOTPLUG,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT) ||
+  out=$(${run[@]+"${run[@]}"} lsblk -P -p -o NAME,KNAME,PKNAME,MAJ:MIN,TYPE,SIZE,RM,HOTPLUG,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT,VENDOR,MODEL) ||
     die "lsblk failed"
-  DEVS=() NAME=() TYPE=() SIZE=() FSTYPE=() LABEL=() UUID=() MNT=()
+  DEVS=() NAME=() TYPE=() SIZE=() FSTYPE=() LABEL=() UUID=() MNT=() MODEL=()
   PARENTS=() HOT=() SYSTEM=() HASKIDS=()
   while IFS= read -r line; do
     parse_pairs "$line"
@@ -127,6 +141,7 @@ scan() {
     NAME[$k]=${F[NAME]} TYPE[$k]=${F[TYPE]} SIZE[$k]=${F[SIZE]// /}
     FSTYPE[$k]=${F[FSTYPE]} LABEL[$k]=${F[LABEL]} UUID[$k]=${F[UUID]}
     MNT[$k]=${F[MOUNTPOINT]}
+    set_model "$k" "${F[VENDOR]:-}" "${F[MODEL]:-}"
     if [[ -z ${FSTYPE[$k]} ]]; then      # the key is MAJ_MIN in some versions
       p=${F[MAJ:MIN]:-${F[MAJ_MIN]:-}}
       udev_fill "$k" "${p// /}"
@@ -163,8 +178,13 @@ is_filesystem() {
 is_under() { lineage "$1" | grep -Fxq -- "$2"; }
 
 describe() {
-  local s="${NAME[$1]}  ${SIZE[$1]}  ${FSTYPE[$1]:-?}"
-  [[ -z ${LABEL[$1]} ]] || s+="  \"${LABEL[$1]}\""
+  local p s="${NAME[$1]}  ${SIZE[$1]}  ${FSTYPE[$1]:-?}"
+  if [[ -n ${LABEL[$1]} ]]; then s+="  \"${LABEL[$1]}\""
+  else                           # no label: say which drive it is on
+    while IFS= read -r p; do
+      [[ -z ${MODEL[$p]:-} ]] || { s+="  (${MODEL[$p]})"; break; }
+    done < <(lineage "$1")
+  fi
   [[ -z ${MNT[$1]} ]] || s+="  on ${MNT[$1]}"
   printf '%s' "$s"
 }
@@ -385,10 +405,10 @@ do_eject() {
 # Set CELLS to the table cells of a device, or to the header without one.
 device_cells() {
   local k=${1:-} state
-  if [[ -z $k ]]; then CELLS=(DEVICE TYPE SIZE FSTYPE LABEL MOUNTED); return; fi
+  if [[ -z $k ]]; then CELLS=(DEVICE TYPE SIZE FSTYPE LABEL/MODEL MOUNTED); return; fi
   state=${MNT[$k]:--}
   [[ ${FSTYPE[$k]} != crypto_LUKS || -n ${HASKIDS[$k]:-} ]] || state='(locked)'
-  CELLS=("${NAME[$k]}" "${TYPE[$k]}" "${SIZE[$k]}" "${FSTYPE[$k]:--}" "${LABEL[$k]:--}" "$state")
+  CELLS=("${NAME[$k]}" "${TYPE[$k]}" "${SIZE[$k]}" "${FSTYPE[$k]:--}" "${LABEL[$k]:-${MODEL[$k]:--}}" "$state")
 }
 
 # Set WIDTH so that every column just fits the header and ROWS.
