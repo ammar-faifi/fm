@@ -3,6 +3,9 @@
 Fast mount for removable storage on Linux. One Bash script around `lsblk`,
 `udisksctl`, `mount` and `umount`.
 
+![Recording](./output.gif)
+
+
 ```
 fm                 browse removable storage interactively
 fm list            just print it (also what plain fm does in a pipe or script)
